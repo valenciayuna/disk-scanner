@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""Disk Doctor — health diagnostics for Archil disks.
+"""Disk Scanner — health diagnostics for Archil disks.
 
 Reads the Archil control plane, applies a set of checks, and keeps a
 time-series history on an Archil disk so drift between runs is visible.
 
 Usage:
-    python3 doctor.py scan
-    python3 doctor.py scan --json
-    python3 doctor.py history
+    python3 scanner.py scan
+    python3 scanner.py scan --json
+    python3 scanner.py history
 """
 from __future__ import annotations
 
@@ -21,7 +21,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 CONTROL_HOST = "https://control.blue.us-central1.gcp.prod.archil.com"
-STATE_DIR = Path(os.environ.get("DOCTOR_STATE", "/mnt/archil/memory/disk-doctor"))
+STATE_DIR = Path(os.environ.get("SCANNER_STATE", "/mnt/archil/memory/disk-scanner"))
 
 
 # ---------------------------------------------------------------- API
@@ -279,7 +279,7 @@ BAR = {"critical": "\u2588\u2588\u2588\u2588", "warning": "\u2588\u2588\u2588\u2
 
 def render(results: list[dict]) -> None:
     print()
-    print(f"{C['bold']}  DISK DOCTOR{C['end']}  {C['dim']}Archil health diagnostics{C['end']}")
+    print(f"{C['bold']}  DISK SCANNER{C['end']}  {C['dim']}Archil health diagnostics{C['end']}")
     print(f"  {C['dim']}scanned {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S')} UTC "
           f"· {len(results)} disk(s){C['end']}")
     print()
@@ -322,7 +322,7 @@ def write_report(results: list[dict], now: datetime) -> Path:
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     path = STATE_DIR / "latest-report.md"
     lines = [
-        "# Disk Doctor report",
+        "# Disk Scanner report",
         "",
         f"Scanned: {now.strftime('%Y-%m-%d %H:%M:%S')} UTC",
         "",
@@ -379,11 +379,11 @@ def diff_previous(results: list[dict]) -> list[str]:
 def show_history(limit: int = 8) -> None:
     path = STATE_DIR / "scans.jsonl"
     if not path.exists():
-        print("No scans recorded yet. Run: doctor.py scan")
+        print("No scans recorded yet. Run: scanner.py scan")
         return
     lines = path.read_text().strip().splitlines()
     lines.sort(key=lambda l: json.loads(l)["scannedAt"])
-    print(f"\n  {C['bold']}DISK DOCTOR{C['end']}  {C['dim']}history · {len(lines)} scan(s){C['end']}\n")
+    print(f"\n  {C['bold']}DISK SCANNER{C['end']}  {C['dim']}history · {len(lines)} scan(s){C['end']}\n")
     prev: dict[str, int] = {}
     for line in lines[-limit:]:
         rec = json.loads(line)
@@ -403,7 +403,7 @@ def show_history(limit: int = 8) -> None:
 # ---------------------------------------------------------------- main
 
 def main() -> int:
-    ap = argparse.ArgumentParser(prog="doctor.py", description=__doc__)
+    ap = argparse.ArgumentParser(prog="scanner.py", description=__doc__)
     sub = ap.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("scan", help="scan all disks")
     s.add_argument("--json", action="store_true", help="machine-readable output")

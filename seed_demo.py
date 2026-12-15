@@ -9,7 +9,7 @@ import os
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-STATE = Path(os.environ.get("DOCTOR_STATE", "/mnt/archil/memory/disk-doctor"))
+STATE = Path(os.environ.get("SCANNER_STATE", "/mnt/archil/memory/disk-scanner"))
 STATE.mkdir(parents=True, exist_ok=True)
 path = STATE / "scans.jsonl"
 

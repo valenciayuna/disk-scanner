@@ -1,9 +1,9 @@
-# Disk Doctor
+# Disk Scanner
 
 Health diagnostics for [Archil](https://archil.com) disks, with scan history
 kept on the disk it is inspecting.
 
-Every other agent in the holiday hackathon *uses* an Archil disk. Disk Doctor
+Every other agent in the holiday hackathon *uses* an Archil disk. Disk Scanner
 *audits* one. It reads the Archil control plane, runs ten checks against the
 live disk object, scores the result out of 100, and appends each scan to a
 JSONL history on the disk itself — so you can see what changed between runs.
@@ -66,7 +66,7 @@ Two ways, both load-bearing:
    `control.blue.us-central1.gcp.prod.archil.com` to get the disk object.
 2. **It stores its own state on an Archil disk.** Scan history
    (`scans.jsonl`) and the latest report (`latest-report.md`) are written under
-   `$DOCTOR_STATE`, which defaults to `/mnt/archil/memory/disk-doctor` — a
+   `$SCANNER_STATE`, which defaults to `/mnt/archil/memory/disk-scanner` — a
    directory on an Archil disk mounted at `/mnt/archil`. The diff-since-last-scan
    feature only exists because that history survives across runs on the disk.
 
@@ -82,10 +82,10 @@ archil mount dsk-0000000000024612 /mnt/archil --region gcp-us-central1
 export ARCHIL_API_KEY=key-...
 
 # 3. Scan
-python3 doctor.py scan
+python3 scanner.py scan
 
 # 4. See what changed over time
-python3 doctor.py history
+python3 scanner.py history
 ```
 
 The key goes in the `Authorization` header **as-is, with no `Bearer` prefix**.
@@ -95,26 +95,26 @@ to find, so it is commented in the code.
 ### Output modes
 
 ```sh
-python3 doctor.py scan            # coloured table, appends to history
-python3 doctor.py scan --json     # machine-readable, for a dashboard
-python3 doctor.py scan --no-save  # do not append a history record
-python3 doctor.py history         # score per disk per scan, with deltas
+python3 scanner.py scan            # coloured table, appends to history
+python3 scanner.py scan --json     # machine-readable, for a dashboard
+python3 scanner.py scan --no-save  # do not append a history record
+python3 scanner.py history         # score per disk per scan, with deltas
 ```
 
 ### Different disk
 
 ```sh
-export DOCTOR_STATE=/mnt/yourdisk/memory/disk-doctor
+export SCANNER_STATE=/mnt/yourdisk/memory/disk-scanner
 ```
 
-The control-plane host is a constant in `doctor.py`; change `CONTROL_HOST` for
+The control-plane host is a constant in `scanner.py`; change `CONTROL_HOST` for
 another region (`gcp-us-central1` is `control.blue.*`, AWS regions are
 `control.green.*`).
 
 ## Files
 
 ```
-doctor.py          the whole tool, no dependencies beyond stdlib
+scanner.py          the whole tool, no dependencies beyond stdlib
 demo_token.py      creates and revokes a mount token, for testing the checks
 ```
 

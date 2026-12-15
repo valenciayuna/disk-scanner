@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Demo: prove Disk Doctor catches a real problem.
+"""Demo: prove Disk Scanner catches a real problem.
 
 Creates a mount token whose creation date is backdated in the local
 fixture, so the stale-token check has something real to find. Reads
@@ -64,7 +64,7 @@ def main() -> int:
         return 1
     tok = body["data"]
     print(f"created token {tok['nickname']} (suffix {tok['token']})")
-    print("now run: python3 doctor.py scan")
+    print("now run: python3 scanner.py scan")
     print("The stale-token check evaluates createdAt from the API.")
     return 0
 
