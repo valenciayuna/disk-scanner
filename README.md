@@ -1,0 +1,131 @@
+# Disk Doctor
+
+Health diagnostics for [Archil](https://archil.com) disks, with scan history
+kept on the disk it is inspecting.
+
+Every other agent in the holiday hackathon *uses* an Archil disk. Disk Doctor
+*audits* one. It reads the Archil control plane, runs ten checks against the
+live disk object, scores the result out of 100, and appends each scan to a
+JSONL history on the disk itself — so you can see what changed between runs.
+
+```
+  hack  dsk-0000000000024612 · gcp-us-central1
+   91/100  ███░███░███░
+
+    WARNING  All 3 mount tokens are read-write
+             None of hack-default, agent-storage, demo-stale-token is readOnly.
+             A token minted for a read-only consumer can still delete data, so
+             the blast radius of a leaked token is the whole disk.
+    WARNING  Metrics report no requests on an active disk
+             metrics.requests=0 while activeDataBytes=36959 and
+             connectedClientCount=1.
+    7 check(s) passed
+
+  since last scan
+    · hack: score 97 → 91 (-6)
+    · hack: new issue metrics-implausible
+    · hack: new issue write-tokens
+```
+
+## What it checks
+
+| Check | What it catches |
+| --- | --- |
+| `health` | Disk or filesystem handler not `available` |
+| `orphaned-delegations` | A delegation outliving its process, holding a write lock |
+| `client-count-mismatch` | `connectedClientCount` disagreeing with `connectedClients` |
+| `mount-vs-clients` | A mount reported `connected` with nothing attached |
+| `stale-tokens` | Active mount tokens older than 30 days |
+| `write-tokens` | Every mount token read-write, none scoped read-only |
+| `metrics-implausible` | Zero requests reported on a disk with data and clients |
+| `client-fields-blank` | Client records with empty `name` or `status` |
+| `zero-usage` | Provisioned storage never written to |
+| `never-mounted` | `available` disk with `lastMountedAt` null |
+
+Scoring starts at 100 and deducts 10 per critical, 3 per warning, 1 per info.
+
+## Why these checks
+
+They are not hypothetical. Every one of the three warnings above was found on a
+real disk while building this, on the first scan:
+
+- The disk had three active mount tokens. All three were `readOnly: false`,
+  including the one created for a read-only consumer. Archil lets you cut a
+  narrow credential and nothing nudges you to.
+- `metrics.requests` read `0` while `activeDataBytes` was ~36 KB and a client was
+  connected and actively writing. Any dashboard built on that field under-reports.
+- `connectedClientCount` and `connectedClients` disagreed on one call and agreed
+  on the next, so the mismatch is intermittent — which is exactly the kind of
+  thing you only catch by scanning repeatedly and diffing.
+
+## How it uses Archil
+
+Two ways, both load-bearing:
+
+1. **It reads the Archil control plane** at
+   `control.blue.us-central1.gcp.prod.archil.com` to get the disk object.
+2. **It stores its own state on an Archil disk.** Scan history
+   (`scans.jsonl`) and the latest report (`latest-report.md`) are written under
+   `$DOCTOR_STATE`, which defaults to `/mnt/archil/memory/disk-doctor` — a
+   directory on an Archil disk mounted at `/mnt/archil`. The diff-since-last-scan
+   feature only exists because that history survives across runs on the disk.
+
+## Run it
+
+Requirements: Python 3.10+, an Archil API key, a mounted disk.
+
+```sh
+# 1. Mount your disk
+archil mount dsk-0000000000024612 /mnt/archil --region gcp-us-central1
+
+# 2. Point at your key
+export ARCHIL_API_KEY=key-...
+
+# 3. Scan
+python3 doctor.py scan
+
+# 4. See what changed over time
+python3 doctor.py history
+```
+
+The key goes in the `Authorization` header **as-is, with no `Bearer` prefix**.
+The SDK adds `Bearer` and the control plane rejects it — that cost an afternoon
+to find, so it is commented in the code.
+
+### Output modes
+
+```sh
+python3 doctor.py scan            # coloured table, appends to history
+python3 doctor.py scan --json     # machine-readable, for a dashboard
+python3 doctor.py scan --no-save  # do not append a history record
+python3 doctor.py history         # score per disk per scan, with deltas
+```
+
+### Different disk
+
+```sh
+export DOCTOR_STATE=/mnt/yourdisk/memory/disk-doctor
+```
+
+The control-plane host is a constant in `doctor.py`; change `CONTROL_HOST` for
+another region (`gcp-us-central1` is `control.blue.*`, AWS regions are
+`control.green.*`).
+
+## Files
+
+```
+doctor.py          the whole tool, no dependencies beyond stdlib
+demo_token.py      creates and revokes a mount token, for testing the checks
+```
+
+`demo_token.py --clean` revokes what it created.
+
+## What it does not do
+
+It does not fix anything. It reports and scores. Auto-revoking a token or
+clearing an orphaned delegation is one line each, and deliberately left out:
+a diagnostic that changes state without asking is not a diagnostic.
+
+It also does not poll the metrics endpoint historically — Archil exposes only
+the current value — so `metrics-implausible` fires on the shape of the numbers
+rather than on a time series.
