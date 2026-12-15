@@ -90,6 +90,11 @@ def check_client_mismatch(disk: dict, now: datetime) -> dict:
                        f"{len(clients)} entries. A monitor that trusts the count "
                        f"will over-report live mounts; one that trusts the array "
                        f"will under-report them."),
+            "fix": "Read connectedClients, not connectedClientCount.",
+            "fixKind": "code",
+            "fixCmd": "clients = disk.get('connectedClients') or []  # not the count",
+            "fixImpact": "Nothing to change on the disk. This is a client-side "
+                         "fix: stop trusting the scalar.",
         }
     return {"id": "client-count", "severity": "ok",
             "title": "Client count consistent",
@@ -110,7 +115,12 @@ def check_stale_tokens(disk: dict, now: datetime, max_age_days: float = 30) -> d
         return {"id": "stale-tokens", "severity": "warning",
                 "title": f"{len(stale)} mount token(s) never rotated",
                 "detail": f"Active tokens older than {max_age_days:.0f} days: {names}. "
-                          f"Each is a standing credential that can mount read-write."}
+                          f"Each is a standing credential that can mount read-write.",
+                "fix": "Rotate: mint a replacement, move the client, revoke the old.",
+                "fixKind": "manual",
+                "fixCmd": f"python3 scanner.py fix --revoke-token <nickname> --disk {disk.get('id')}",
+                "fixImpact": "Revoking a token that a client still uses breaks it "
+                             "on the next mount. Mint the replacement first."}
     return {"id": "stale-tokens", "severity": "ok",
             "title": "No stale mount tokens",
             "detail": f"{len(tokens)} active token(s), all newer than {max_age_days:.0f} days."}
@@ -123,7 +133,14 @@ def check_orphaned_delegations(disk: dict, now: datetime) -> dict:
                 "title": f"{len(orphans)} orphaned delegation(s)",
                 "detail": ("A delegation outlived the process that created it. "
                            "These hold the disk in single-writer mode and block "
-                           "the next mount with a delegation conflict.")}
+                           "the next mount with a delegation conflict."),
+                "fix": "Revoke the orphaned delegation so the disk leaves "
+                       "single-writer mode.",
+                "fixKind": "manual",
+                "fixCmd": (f"python3 scanner.py fix --revoke-delegation "
+                           f"--disk {disk.get('id')}"),
+                "fixImpact": "Releases a write lock. Only safe if the process "
+                             "that held it is genuinely gone."}
     return {"id": "orphaned-delegations", "severity": "ok",
             "title": "No orphaned delegations",
             "detail": "No delegation is holding a write lock after its owner exited."}
@@ -198,6 +215,12 @@ def check_write_tokens(disk: dict, now: datetime) -> dict:
                        f"read-only consumer such as a dashboard or a backup job "
                        f"can still delete data, so the blast radius of a leaked "
                        f"token is the whole disk."),
+            "fix": "Revoke tokens you cannot account for, then mint scoped ones.",
+            "fixKind": "manual",
+            "fixCmd": (f"python3 scanner.py fix --revoke-token <nickname> "
+                       f"--disk {disk.get('id')}"),
+            "fixImpact": "Deletes a credential. Any client still using it "
+                         "loses access on its next mount.",
         }
     return {"id": "write-tokens", "severity": "ok",
             "title": "Token permissions are mixed",
@@ -219,6 +242,10 @@ def check_metrics_plausibility(disk: dict, now: datetime) -> dict:
                        f"connectedClientCount={clients}. Fresh disks likely reset "
                        f"counters, so a cost or load dashboard built on these "
                        f"fields will under-report real traffic."),
+            "fix": "Poll metrics on an interval and store the series yourself.",
+            "fixKind": "code",
+            "fixCmd": "see README: metrics history pattern",
+            "fixImpact": "Read-only. No change to the disk.",
         }
     return {"id": "metrics", "severity": "ok",
             "title": "Metrics consistent", "detail": f"requests={reqs}."}
@@ -237,6 +264,10 @@ def check_client_fields(disk: dict, now: datetime) -> dict:
             "detail": ("connectedClients entries carry name='' or status='' "
                        "while hostname and ipAddress are populated. Anything that "
                        "groups or alerts by client name needs hostname instead."),
+            "fix": "Key clients on hostname or ipAddress, not name.",
+            "fixKind": "code",
+            "fixCmd": "identity = c.get('hostname') or c.get('ipAddress')",
+            "fixImpact": "Read-only. No change to the disk.",
         }
     return {"id": "client-fields", "severity": "ok",
             "title": "Client records fully populated", "detail": f"{len(clients)} client(s)."}
@@ -296,6 +327,16 @@ def render(results: list[dict]) -> None:
             tag = f["severity"].upper().ljust(8)
             print(f"    {col}{tag}{C['end']} {C['bold']}{f['title']}{C['end']}")
             print(f"             {C['dim']}{f['detail']}{C['end']}")
+            if f.get("fix"):
+                kind = f.get("fixKind", "manual")
+                badge = {"auto": "\033[92mauto\033[0m",
+                         "manual": "\033[93mmanual\033[0m",
+                         "code": "\033[96mclient-side\033[0m"}.get(kind, kind)
+                print(f"             {C['bold']}fix:{C['end']} {f['fix']}  [{badge}]")
+                if f.get("fixCmd"):
+                    print(f"             {C['dim']}  $ {f['fixCmd']}{C['end']}")
+                if f.get("fixImpact"):
+                    print(f"             {C['dim']}  impact: {f['fixImpact']}{C['end']}")
         ok_count = sum(1 for f in r["findings"] if f["severity"] == "ok")
         print(f"    {C['dim']}{ok_count} check(s) passed{C['end']}")
         print()
@@ -402,6 +443,71 @@ def show_history(limit: int = 8) -> None:
 
 # ---------------------------------------------------------------- main
 
+def api_delete(path: str) -> tuple[int, str]:
+    """DELETE against the control plane."""
+    req = urllib.request.Request(
+        CONTROL_HOST + path, method="DELETE",
+        headers={"Authorization": _key(), "Accept": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return r.status, r.read().decode()[:200]
+    except urllib.error.HTTPError as e:
+        return e.code, e.read().decode(errors="replace")[:200]
+
+
+def cmd_fix(args) -> int:
+    """Apply a fix, but only with --yes."""
+    target = args.disk or ""
+    if not target:
+        for d in list_disks():
+            if d.get("name") == args.disk_name:
+                target = d["id"]
+                break
+    if not target:
+        print("Need --disk <id> or --disk-name <name>.")
+        return 1
+
+    if args.revoke_token:
+        detail = disk_detail(target)
+        match = [u for u in (detail.get("authorizedUsers") or [])
+                 if u.get("nickname") == args.revoke_token]
+        if not match:
+            print(f"No active token named '{args.revoke_token}' on {target}.")
+            return 1
+        ident = match[0]["identifier"]
+        print(f"\n  About to revoke token '{args.revoke_token}' ({ident[:12]}…) on {target}.")
+        print(f"  {C['warning']}Any client still using this token loses access on its "
+              f"next mount.{C['end']}")
+        if not args.yes:
+            print(f"\n  Re-run with {C['bold']}--yes{C['end']} to apply.\n")
+            return 0
+        status, body = api_delete(
+            f"/api/disks/{target}/users/token?identifier={ident}")
+        ok = status in (200, 204)
+        print(f"  {'✓ revoked' if ok else '✗ failed'} — HTTP {status} {body if not ok else ''}\n")
+        return 0 if ok else 1
+
+    if args.revoke_delegation:
+        detail = disk_detail(target)
+        orphans = detail.get("orphanedDelegations") or []
+        if not orphans:
+            print(f"No orphaned delegations on {target}. Nothing to do.")
+            return 0
+        print(f"\n  About to revoke {len(orphans)} orphaned delegation(s) on {target}.")
+        print(f"  {C['warning']}Only safe if the process that held the lock is gone.{C['end']}")
+        if not args.yes:
+            print(f"\n  Re-run with {C['bold']}--yes{C['end']} to apply.\n")
+            return 0
+        status, body = api_delete(f"/api/disks/{target}/revoke-delegation")
+        ok = status in (200, 204)
+        print(f"  {'✓ revoked' if ok else '✗ failed'} — HTTP {status} {body if not ok else ''}\n")
+        return 0 if ok else 1
+
+    print("Nothing to fix. Use --revoke-token <nickname> or --revoke-delegation.")
+    return 1
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(prog="scanner.py", description=__doc__)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -410,7 +516,17 @@ def main() -> int:
     s.add_argument("--no-save", action="store_true", help="do not append to history")
     h = sub.add_parser("history", help="show previous scans")
     h.add_argument("--limit", type=int, default=8)
+    f = sub.add_parser("fix", help="apply a remediation")
+    f.add_argument("--disk", help="disk id")
+    f.add_argument("--disk-name", help="disk name, resolved via the API")
+    f.add_argument("--revoke-token", metavar="NICKNAME")
+    f.add_argument("--revoke-delegation", action="store_true")
+    f.add_argument("--yes", action="store_true",
+                   help="actually apply the change; without this it only dry-runs")
     args = ap.parse_args()
+
+    if args.cmd == "fix":
+        return cmd_fix(args)
 
     if args.cmd == "history":
         show_history(args.limit)

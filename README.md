@@ -44,6 +44,52 @@ JSONL history on the disk itself — so you can see what changed between runs.
 
 Scoring starts at 100 and deducts 10 per critical, 3 per warning, 1 per info.
 
+## Every finding ships with a fix
+
+Each finding carries a remediation, tagged by who has to act:
+
+| Kind | Meaning |
+| --- | --- |
+| `client-side` | Your code is reading the wrong field. Nothing to change on the disk. |
+| `manual` | Needs a human decision. The tool prints the exact command. |
+| `auto` | Safe to apply without thinking about it. |
+
+The scan output shows the fix inline:
+
+```
+WARNING  All 2 mount tokens are read-write
+         fix: Revoke tokens you cannot account for, then mint scoped ones.  [manual]
+           $ python3 scanner.py fix --revoke-token <nickname> --disk dsk-...
+           impact: Deletes a credential. Any client still using it loses access.
+```
+
+### Applying a fix
+
+`fix` **dry-runs by default.** It prints what it would do and stops. Nothing is
+changed until you add `--yes`:
+
+```sh
+# see what would happen
+python3 scanner.py fix --disk-name hack --revoke-token old-dashboard
+
+# actually do it
+python3 scanner.py fix --disk-name hack --revoke-token old-dashboard --yes
+```
+
+Every action prints its impact before it runs. Revoking a token that a live
+client still uses breaks that client on its next mount, so the confirmation line
+says so rather than burying it.
+
+Available actions:
+
+| Flag | Effect |
+| --- | --- |
+| `--revoke-token <nickname>` | Delete an active mount token |
+| `--revoke-delegation` | Release an orphaned write lock |
+
+What it deliberately will not do: mint tokens, change `readOnly`, or resize
+anything. Those need intent the scanner cannot infer.
+
 ## Why these checks
 
 They are not hypothetical. Every one of the three warnings above was found on a
@@ -118,13 +164,22 @@ scanner.py          the whole tool, no dependencies beyond stdlib
 demo_token.py      creates and revokes a mount token, for testing the checks
 ```
 
+`scanner.py` subcommands:
+
+```sh
+python3 scanner.py scan [--json] [--no-save]     # diagnose
+python3 scanner.py history [--limit N]           # score over time
+python3 scanner.py fix ... [--yes]               # remediate
+```
+
 `demo_token.py --clean` revokes what it created.
 
 ## What it does not do
 
-It does not fix anything. It reports and scores. Auto-revoking a token or
-clearing an orphaned delegation is one line each, and deliberately left out:
-a diagnostic that changes state without asking is not a diagnostic.
+It does not fix anything without `--yes`. The `fix` subcommand dry-runs by
+default and prints the impact of the change before applying it. A diagnostic
+that can silently mutate the thing it is diagnosing is not safe to run in a
+cron job.
 
 It also does not poll the metrics endpoint historically — Archil exposes only
 the current value — so `metrics-implausible` fires on the shape of the numbers
