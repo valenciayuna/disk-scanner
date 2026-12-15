@@ -8,7 +8,9 @@
 
 Built for the [Archil Holiday Hackathon](https://archil.com/holiday-hackathon) · `#ArchilHolidayHack`
 
-![Disk Scanner running against a live Archil disk](docs/scan.png)
+<video src="https://github.com/valenciayuna/disk-scanner/raw/master/docs/demo.mp4" controls muted playsinline width="100%"></video>
+
+*104-second demo — the scan, the three findings, and the fix workflow.*
 
 </div>
 
