@@ -12,6 +12,8 @@ Built for the [Archil Holiday Hackathon](https://archil.com/holiday-hackathon) Â
 
 *104-second demo â€” the scan, the three findings, and the fix workflow.*
 
+[![Disk Scanner running against a live Archil disk](docs/scan.png)](docs/demo.mp4)
+
 </div>
 
 ---
