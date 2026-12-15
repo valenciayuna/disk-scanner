@@ -8,6 +8,8 @@
 
 Built for the [Archil Holiday Hackathon](https://archil.com/holiday-hackathon) · `#ArchilHolidayHack`
 
+![Disk Scanner running against a live Archil disk](docs/scan.png)
+
 </div>
 
 ---
