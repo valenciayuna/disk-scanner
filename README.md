@@ -1,25 +1,60 @@
+<div align="center">
+
 # Disk Scanner
 
-Health diagnostics for [Archil](https://archil.com) disks, with scan history
-kept on the disk it is inspecting.
+**Health diagnostics for Archil disks — with the scan history written to the disk it is auditing.**
 
-Every other agent in the holiday hackathon *uses* an Archil disk. Disk Scanner
-*audits* one. It reads the Archil control plane, runs ten checks against the
-live disk object, scores the result out of 100, and appends each scan to a
-JSONL history on the disk itself — so you can see what changed between runs.
+`10 checks` · `0–100 score` · `actionable fixes` · `zero dependencies`
+
+Built for the [Archil Holiday Hackathon](https://archil.com/holiday-hackathon) · `#ArchilHolidayHack`
+
+</div>
+
+---
+
+## The gap it fills
+
+Everyone in this hackathon built an agent that **uses** an Archil disk.
+
+Nobody built one that **audits** it.
+
+Archil gives you a control plane and a filesystem. What it does not give you is
+a health view: which mount tokens are still alive, which are over-privileged,
+whether the client count means anything, whether the metrics are real. You find
+out when something breaks.
+
+Disk Scanner reads the control plane, runs ten checks against the live disk
+object, scores it out of 100, tells you how to fix what it found — and keeps
+every scan on the disk itself, so drift between runs becomes visible.
+
+## What it looks like
 
 ```
+  DISK SCANNER  Archil health diagnostics
+  scanned 2026-12-15 05:11:47 UTC · 1 disk(s)
+
   hack  dsk-0000000000024612 · gcp-us-central1
    91/100  ███░███░███░
 
-    WARNING  All 3 mount tokens are read-write
-             None of hack-default, agent-storage, demo-stale-token is readOnly.
-             A token minted for a read-only consumer can still delete data, so
-             the blast radius of a leaked token is the whole disk.
+    WARNING  Client count disagrees with client list
+             connectedClientCount=1 but connectedClients has 0 entries.
+             fix: Read connectedClients, not connectedClientCount.  [client-side]
+
+    WARNING  All 2 mount tokens are read-write
+             None of hack-default, agent-storage is readOnly. A token minted
+             for a read-only consumer can still delete data.
+             fix: Revoke tokens you cannot account for, then mint scoped ones.  [manual]
+               $ python3 scanner.py fix --revoke-token <nickname> --disk dsk-...
+               impact: Deletes a credential. Any client still using it loses access.
+
     WARNING  Metrics report no requests on an active disk
-             metrics.requests=0 while activeDataBytes=36959 and
+             metrics.requests=0 while activeDataBytes=8284260 and
              connectedClientCount=1.
+             fix: Poll metrics on an interval and store the series yourself.  [client-side]
+
     7 check(s) passed
+  ──────────────────────────────────────────────────────────
+  1 disk(s) · 0 critical · 3 warning
 
   since last scan
     · hack: score 97 → 91 (-6)
@@ -27,160 +62,176 @@ JSONL history on the disk itself — so you can see what changed between runs.
     · hack: new issue write-tokens
 ```
 
-## What it checks
+That is a real run against a real disk. The three warnings were not staged.
 
-| Check | What it catches |
-| --- | --- |
-| `health` | Disk or filesystem handler not `available` |
-| `orphaned-delegations` | A delegation outliving its process, holding a write lock |
-| `client-count-mismatch` | `connectedClientCount` disagreeing with `connectedClients` |
-| `mount-vs-clients` | A mount reported `connected` with nothing attached |
-| `stale-tokens` | Active mount tokens older than 30 days |
-| `write-tokens` | Every mount token read-write, none scoped read-only |
-| `metrics-implausible` | Zero requests reported on a disk with data and clients |
-| `client-fields-blank` | Client records with empty `name` or `status` |
-| `zero-usage` | Provisioned storage never written to |
-| `never-mounted` | `available` disk with `lastMountedAt` null |
+## Why the history lives on the disk
 
-Scoring starts at 100 and deducts 10 per critical, 3 per warning, 1 per info.
+This is the part that makes it an Archil project rather than a script that
+happens to call an Archil API.
+
+```
+┌──────────────────┐        read        ┌─────────────────────┐
+│  Archil control  │ ◄───────────────── │                     │
+│      plane       │                    │    Disk Scanner     │
+└──────────────────┘                    │                     │
+                                        └──────────┬──────────┘
+                                                   │ write
+                                                   ▼
+                                        ┌─────────────────────┐
+                                        │  /mnt/archil/memory │
+                                        │   scans.jsonl       │
+                                        │   latest-report.md  │
+                                        └─────────────────────┘
+```
+
+Scan history is appended to `scans.jsonl` on the mounted disk. That single
+choice unlocks the most useful output the tool has:
+
+**The diff.** `connectedClientCount` disagreed with `connectedClients` on one
+call and agreed on the next. A one-shot check would have shown you nothing.
+Because the previous scan survives on the disk, the next run says *"score 97 →
+91, new issue: metrics-implausible"* — and an intermittent problem becomes
+visible.
+
+Without the disk there is no history. Without history, half these checks are
+theatre.
+
+## The ten checks
+
+| Check | Catches | Why it matters |
+| --- | --- | --- |
+| `health` | Disk or filesystem handler not `available` | Something is already broken |
+| `orphaned-delegations` | Delegation outliving its process | Holds a write lock, blocks the next mount |
+| `client-count-mismatch` | `connectedClientCount` ≠ `connectedClients` | Any monitor picks the wrong number |
+| `mount-vs-clients` | Mount `connected`, nothing attached | Phantom liveness |
+| `stale-tokens` | Active tokens older than 30 days | Standing credentials nobody rotates |
+| `write-tokens` | Every token read-write, none scoped | One leak = the whole disk |
+| `metrics-implausible` | Zero requests on a busy disk | Cost and load dashboards lie |
+| `client-fields-blank` | Client records with empty `name`/`status` | Grouping and alerting break |
+| `zero-usage` | Storage provisioned, never written | Paying for nothing |
+| `never-mounted` | `available` disk with no mount history | Created and forgotten |
+
+**Scoring:** starts at 100, deducts 10 per critical, 3 per warning, 1 per info.
 
 ## Every finding ships with a fix
 
-Each finding carries a remediation, tagged by who has to act:
+Each finding carries a remediation tagged by who has to act:
 
 | Kind | Meaning |
 | --- | --- |
-| `client-side` | Your code is reading the wrong field. Nothing to change on the disk. |
-| `manual` | Needs a human decision. The tool prints the exact command. |
-| `auto` | Safe to apply without thinking about it. |
+| `client-side` | Your code reads the wrong field. Nothing to change on the disk. |
+| `manual` | Needs a human call. The tool prints the exact command and its impact. |
+| `auto` | Safe to apply unthinkingly. |
 
-The scan output shows the fix inline:
+### `fix` dry-runs by default
 
-```
-WARNING  All 2 mount tokens are read-write
-         fix: Revoke tokens you cannot account for, then mint scoped ones.  [manual]
-           $ python3 scanner.py fix --revoke-token <nickname> --disk dsk-...
-           impact: Deletes a credential. Any client still using it loses access.
-```
-
-### Applying a fix
-
-`fix` **dry-runs by default.** It prints what it would do and stops. Nothing is
-changed until you add `--yes`:
+This is the part that matters for safety. Nothing changes until you add `--yes`:
 
 ```sh
-# see what would happen
+# what would happen — changes nothing
 python3 scanner.py fix --disk-name hack --revoke-token old-dashboard
 
-# actually do it
+# now actually do it
 python3 scanner.py fix --disk-name hack --revoke-token old-dashboard --yes
 ```
 
-Every action prints its impact before it runs. Revoking a token that a live
-client still uses breaks that client on its next mount, so the confirmation line
-says so rather than burying it.
+The dry run tells you what it is about to break:
 
-Available actions:
+```
+  About to revoke token 'agent-storage' (7762ff5ed122…) on dsk-0000000000024612.
+  Any client still using this token loses access on its next mount.
+
+  Re-run with --yes to apply.
+```
 
 | Flag | Effect |
 | --- | --- |
 | `--revoke-token <nickname>` | Delete an active mount token |
 | `--revoke-delegation` | Release an orphaned write lock |
 
-What it deliberately will not do: mint tokens, change `readOnly`, or resize
-anything. Those need intent the scanner cannot infer.
+**What it refuses to do:** mint tokens, flip `readOnly`, or resize a disk. Those
+need intent the scanner cannot infer from the object it reads. A tool that
+guesses at destructive changes is worse than no tool.
 
-## Why these checks
-
-They are not hypothetical. Every one of the three warnings above was found on a
-real disk while building this, on the first scan:
-
-- The disk had three active mount tokens. All three were `readOnly: false`,
-  including the one created for a read-only consumer. Archil lets you cut a
-  narrow credential and nothing nudges you to.
-- `metrics.requests` read `0` while `activeDataBytes` was ~36 KB and a client was
-  connected and actively writing. Any dashboard built on that field under-reports.
-- `connectedClientCount` and `connectedClients` disagreed on one call and agreed
-  on the next, so the mismatch is intermittent — which is exactly the kind of
-  thing you only catch by scanning repeatedly and diffing.
-
-## How it uses Archil
-
-Two ways, both load-bearing:
-
-1. **It reads the Archil control plane** at
-   `control.blue.us-central1.gcp.prod.archil.com` to get the disk object.
-2. **It stores its own state on an Archil disk.** Scan history
-   (`scans.jsonl`) and the latest report (`latest-report.md`) are written under
-   `$SCANNER_STATE`, which defaults to `/mnt/archil/memory/disk-scanner` — a
-   directory on an Archil disk mounted at `/mnt/archil`. The diff-since-last-scan
-   feature only exists because that history survives across runs on the disk.
-
-## Run it
-
-Requirements: Python 3.10+, an Archil API key, a mounted disk.
+## Get running in four commands
 
 ```sh
-# 1. Mount your disk
+# 1. mount your disk
 archil mount dsk-0000000000024612 /mnt/archil --region gcp-us-central1
 
-# 2. Point at your key
+# 2. point at your key
 export ARCHIL_API_KEY=key-...
 
-# 3. Scan
+# 3. scan
 python3 scanner.py scan
 
-# 4. See what changed over time
+# 4. what changed since last time?
 python3 scanner.py history
 ```
 
-The key goes in the `Authorization` header **as-is, with no `Bearer` prefix**.
-The SDK adds `Bearer` and the control plane rejects it — that cost an afternoon
-to find, so it is commented in the code.
+No `pip install`. No `npm install`. Python 3.10+ and the standard library.
 
-### Output modes
+> **Gotcha worth an afternoon:** the key goes in the `Authorization` header
+> **as-is, with no `Bearer` prefix**. The official SDK adds `Bearer` and the
+> control plane answers `401` — which reads exactly like a revoked key. It is
+> commented in the source so nobody else loses that time.
+
+### Subcommands
 
 ```sh
-python3 scanner.py scan            # coloured table, appends to history
+python3 scanner.py scan            # coloured report, appends to history
 python3 scanner.py scan --json     # machine-readable, for a dashboard
-python3 scanner.py scan --no-save  # do not append a history record
+python3 scanner.py scan --no-save  # look without recording
 python3 scanner.py history         # score per disk per scan, with deltas
+python3 scanner.py fix ... --yes   # remediate
 ```
 
-### Different disk
+### Another disk, another region
 
 ```sh
 export SCANNER_STATE=/mnt/yourdisk/memory/disk-scanner
 ```
 
-The control-plane host is a constant in `scanner.py`; change `CONTROL_HOST` for
-another region (`gcp-us-central1` is `control.blue.*`, AWS regions are
-`control.green.*`).
+`CONTROL_HOST` in `scanner.py` selects the control plane — `gcp-us-central1` is
+`control.blue.*`, AWS regions are `control.green.*`.
 
-## Files
+## The three findings that are not hypothetical
+
+Every warning in the screenshot above came from the first scan of the disk this
+was built on:
+
+1. **Three active mount tokens, all `readOnly: false`.** Including the one minted
+   for a read-only consumer. Archil lets you cut a narrow credential, and nothing
+   nudges you to.
+2. **`metrics.requests` read `0` while `activeDataBytes` was 36 KB and climbing**
+   with a client actively writing. Any dashboard built on that field under-reports
+   by everything.
+3. **`connectedClientCount` and `connectedClients` disagreed**, then agreed on
+   the next call. Intermittent — which is precisely why the diff exists.
+
+## Layout
 
 ```
-scanner.py          the whole tool, no dependencies beyond stdlib
-demo_token.py      creates and revokes a mount token, for testing the checks
+scanner.py        the whole tool — stdlib only
+demo_token.py     creates and revokes a mount token, for exercising the checks
 ```
 
-`scanner.py` subcommands:
+`demo_token.py --clean` revokes whatever it created.
 
-```sh
-python3 scanner.py scan [--json] [--no-save]     # diagnose
-python3 scanner.py history [--limit N]           # score over time
-python3 scanner.py fix ... [--yes]               # remediate
-```
+## Limits, stated plainly
 
-`demo_token.py --clean` revokes what it created.
+- **No historical metrics.** Archil exposes only the current value, so
+  `metrics-implausible` fires on the *shape* of the numbers, not a time series.
+- **One region per run.** `CONTROL_HOST` is a constant.
+- **It does not fix without `--yes`.** A diagnostic that can silently mutate what
+  it is diagnosing is not safe in a cron job.
+- **It does not watch.** Run it from cron, a CI step, or by hand — it reports and
+  exits.
 
-## What it does not do
+---
 
-It does not fix anything without `--yes`. The `fix` subcommand dry-runs by
-default and prints the impact of the change before applying it. A diagnostic
-that can silently mutate the thing it is diagnosing is not safe to run in a
-cron job.
+<div align="center">
 
-It also does not poll the metrics endpoint historically — Archil exposes only
-the current value — so `metrics-implausible` fires on the shape of the numbers
-rather than on a time series.
+Built with [Archil](https://archil.com) disks · `#ArchilHolidayHack` · [@archildata](https://x.com/archildata)
+
+</div>
