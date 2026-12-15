@@ -1,0 +1,40 @@
+{
+  "id": "dsk-0000000000000001",
+  "name": "testdisk",
+  "region": "gcp-us-central1",
+  "status": "available",
+  "fsHandlerStatus": "available",
+  "activeDataBytes": 4096,
+  "lastMountedAt": "2026-12-01T00:00:00Z",
+  "connectedClientCount": 1,
+  "connectedClients": [
+    {
+      "hostname": "testhost",
+      "ipAddress": "10.0.0.1",
+      "status": "active",
+      "name": "testhost"
+    }
+  ],
+  "orphanedDelegations": [],
+  "metrics": {
+    "requests": "500",
+    "dataTransfer": "1 MB"
+  },
+  "monthlyUsage": "$1.00",
+  "mounts": [
+    {
+      "connectionStatus": "connected",
+      "accessMode": "rw"
+    }
+  ],
+  "authorizedUsers": [
+    {
+      "type": "token",
+      "nickname": "old",
+      "identifier": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "createdAt": "2026-01-01T00:00:00Z",
+      "readOnly": false,
+      "status": "active"
+    }
+  ]
+}

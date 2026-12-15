@@ -23,6 +23,15 @@ from pathlib import Path
 CONTROL_HOST = "https://control.blue.us-central1.gcp.prod.archil.com"
 STATE_DIR = Path(os.environ.get("SCANNER_STATE", "/mnt/archil/memory/disk-scanner"))
 
+SCHEMA_VERSION = 1
+# How many consecutive zero-request scans with growing data before the
+# metrics warning is upgraded from "looks odd" to "provably stuck".
+ZERO_REQUEST_STREAK = 10
+# A finding present in this many of the last FLAP_WINDOW scans, but not all
+# of them, is intermittent rather than persistent.
+FLAP_MIN_HITS = 3
+FLAP_WINDOW = 10
+
 
 # ---------------------------------------------------------------- API
 
@@ -152,7 +161,7 @@ def check_mount_vs_clients(disk: dict, now: datetime) -> dict:
     connected = [m for m in mounts if m.get("connectionStatus") == "connected"]
     clients = disk.get("connectedClients") or []
     if connected and not clients and disk.get("connectedClientCount", 0) == 0:
-        return {"id": "mount-without-client", "severity": "warning",
+        return {"id": "mount-vs-clients", "severity": "warning",
                 "title": "Mount reports connected with no client attached",
                 "detail": (f"{len(connected)} mount(s) show connectionStatus=connected "
                            f"but no client is attached. The backing store link is up "
@@ -227,21 +236,52 @@ def check_write_tokens(disk: dict, now: datetime) -> dict:
             "detail": f"{len(rw)} of {len(tokens)} active token(s) are read-write."}
 
 
-def check_metrics_plausibility(disk: dict, now: datetime) -> dict:
-    """Metrics report zero requests while the disk has data and live clients."""
+def check_metrics_plausibility(disk: dict, now: datetime,
+                                history: list[dict] | None = None) -> dict:
+    """Metrics report zero requests while the disk has data and live clients.
+
+    With enough history this upgrades from a shape-based guess to a proof:
+    if requests has read zero for ZERO_REQUEST_STREAK consecutive scans while
+    activeDataBytes strictly increased, the counter is definitively stuck.
+    """
     metrics = disk.get("metrics") or {}
     reqs = str(metrics.get("requests", "0"))
     data = disk.get("activeDataBytes") or 0
     clients = disk.get("connectedClientCount") or 0
+
+    if history:
+        streak = _zero_request_streak(history, current_requests=reqs,
+                                      current_bytes=data)
+        if streak >= ZERO_REQUEST_STREAK:
+            first = history[0].get("activeDataBytes") or 0
+            grew = data - first
+            return {
+                "id": "metrics-implausible",
+                "severity": "warning",
+                "title": "Request counter is stuck at zero",
+                "detail": (f"requests=0 for {streak} scans while data grew "
+                           f"{grew} bytes (now {data}). This is no longer a "
+                           f"fresh-disk artefact: the counter has not moved "
+                           f"across the whole window."),
+                "fix": "Poll metrics yourself and store the series.",
+                "fixKind": "code",
+                "fixCmd": "see README: metrics history pattern",
+                "fixImpact": "Read-only. No change to the disk.",
+            }
+
     if reqs in ("0", "0 B", "") and (data > 0 or clients > 0):
+        detail = (f"metrics.requests={reqs} while activeDataBytes={data} and "
+                  f"connectedClientCount={clients}. Fresh disks likely reset "
+                  f"counters, so a cost or load dashboard built on these "
+                  f"fields will under-report real traffic.")
+        if history is not None and len(history) < ZERO_REQUEST_STREAK:
+            detail += (f" History is too short to confirm a stuck counter "
+                       f"({len(history)} scan(s), need {ZERO_REQUEST_STREAK}).")
         return {
             "id": "metrics-implausible",
             "severity": "warning",
             "title": "Metrics report no requests on an active disk",
-            "detail": (f"metrics.requests={reqs} while activeDataBytes={data} and "
-                       f"connectedClientCount={clients}. Fresh disks likely reset "
-                       f"counters, so a cost or load dashboard built on these "
-                       f"fields will under-report real traffic."),
+            "detail": detail,
             "fix": "Poll metrics on an interval and store the series yourself.",
             "fixKind": "code",
             "fixCmd": "see README: metrics history pattern",
@@ -249,6 +289,102 @@ def check_metrics_plausibility(disk: dict, now: datetime) -> dict:
         }
     return {"id": "metrics", "severity": "ok",
             "title": "Metrics consistent", "detail": f"requests={reqs}."}
+
+
+def _zero_request_streak(history: list[dict], current_requests: str,
+                         current_bytes: int) -> int:
+    """Count trailing scans with requests==0 and strictly rising bytes."""
+    seq = list(history) + [{"activeDataBytes": current_bytes,
+                            "metrics_requests": current_requests}]
+    streak = 0
+    prev = None
+    for item in reversed(seq):
+        reqs = str(item.get("metrics_requests", item.get("requests", "0")))
+        data = item.get("activeDataBytes") or 0
+        if reqs not in ("0", "0 B", ""):
+            break
+        if prev is not None and data >= prev:
+            break  # data did not strictly grow, so the streak is not instructive
+        prev = data
+        streak += 1
+    return streak
+
+
+def check_flapping(disk: dict, now: datetime,
+                   history: list[dict] | None = None) -> dict:
+    """Findings that come and go across scans.
+
+    Severity is `info`, not `warning`: an intermittent finding is a signal
+    to look at, not a confirmed problem. Many of these are API-side
+    inconsistencies the operator cannot fix, so deducting health score for
+    them would punish the wrong party. Recorded so the diff stays honest.
+    """
+    if not history or len(history) < 3:
+        return {"id": "flapping", "severity": "ok",
+                "title": "Not enough history for flapping detection",
+                "detail": f"{len(history or [])} scan(s) stored, need at least 3."}
+
+    window = history[-FLAP_WINDOW:]
+    seen: dict[str, int] = {}
+    for rec in window:
+        ids = {f.get("id") for f in rec.get("findings", [])
+               if f.get("severity") not in (None, "ok")}
+        for fid in ids:
+            if fid:
+                seen[fid] = seen.get(fid, 0) + 1
+
+    flapping = {fid: hits for fid, hits in seen.items()
+                if FLAP_MIN_HITS <= hits < len(window)}
+    if not flapping:
+        return {"id": "flapping", "severity": "ok",
+                "title": "No flapping findings",
+                "detail": f"No finding appeared in {FLAP_MIN_HITS}+ of the last "
+                          f"{len(window)} scans without being persistent."}
+
+    parts = ", ".join(f"{fid} present in {h}/{len(window)} scans"
+                      for fid, h in sorted(flapping.items()))
+    return {"id": "flapping", "severity": "info",
+            "title": f"{len(flapping)} intermittent finding(s)",
+            "detail": (f"Intermittent across scans: {parts}. A single scan looks "
+                       f"green or red at random; only repeated scans reveal it."),
+            "fix": "Investigate on the API side, or accept the flapping if it "
+                   "does not affect you.",
+            "fixKind": "manual",
+            "fixCmd": "python3 scanner.py accept flapping --disk <name> "
+                      "--reason '...' --until YYYY-MM-DD",
+            "fixImpact": "Marks it accepted. No change to the disk."}
+
+
+def check_growth_rate(disk: dict, now: datetime,
+                      history: list[dict] | None = None) -> dict:
+    """Storage growth in bytes/day over the history window."""
+    if not history or len(history) < 2:
+        return {"id": "growth-rate", "severity": "ok",
+                "title": "Growth rate unavailable",
+                "detail": f"Needs 2+ scans, have {len(history or [])}."}
+
+    first, last = history[0], history[-1]
+    b0 = first.get("activeDataBytes") or 0
+    b1 = last.get("activeDataBytes") or 0
+    try:
+        t0 = datetime.fromisoformat(str(first["scannedAt"]).replace("Z", "+00:00"))
+        t1 = datetime.fromisoformat(str(last["scannedAt"]).replace("Z", "+00:00"))
+    except (KeyError, ValueError):
+        return {"id": "growth-rate", "severity": "ok",
+                "title": "Growth rate unavailable",
+                "detail": "Timestamps in history are unparseable."}
+    days = (t1 - t0).total_seconds() / 86400
+    if days <= 0:
+        return {"id": "growth-rate", "severity": "ok",
+                "title": "Growth rate unavailable",
+                "detail": "All scans share a timestamp."}
+
+    bytes_per_day = (b1 - b0) / days
+    return {"id": "growth-rate", "severity": "info",
+            "title": f"Storage growing {bytes_per_day:,.0f} bytes/day",
+            "detail": (f"{b0:,} → {b1:,} bytes over {days:.2f} day(s) across "
+                       f"{len(history)} scans. Costs one point at most; it is a "
+                       f"trend readout, not a fault.")}
 
 
 def check_client_fields(disk: dict, now: datetime) -> dict:
@@ -287,8 +423,17 @@ CHECKS = [
 ]
 
 
-def diagnose(disk: dict, now: datetime) -> dict:
-    findings = [c(disk, now) for c in CHECKS]
+HISTORY_CHECKS = (check_metrics_plausibility, check_flapping, check_growth_rate)
+
+
+def diagnose(disk: dict, now: datetime, history: list[dict] | None = None) -> dict:
+    """Run every check. History-aware checks get the per-disk scan history."""
+    findings = []
+    for check in CHECKS:
+        if check in HISTORY_CHECKS:
+            findings.append(check(disk, now, history=history))
+        else:
+            findings.append(check(disk, now))
     weight = {"critical": 10, "warning": 3, "info": 1, "ok": 0}
     score = 100 - sum(weight[f["severity"]] for f in findings)
     return {
@@ -297,6 +442,11 @@ def diagnose(disk: dict, now: datetime) -> dict:
         "region": disk.get("region"),
         "score": max(score, 0),
         "findings": findings,
+        # fields the history-derived checks need on the next run
+        "activeDataBytes": disk.get("activeDataBytes") or 0,
+        "metrics_requests": str((disk.get("metrics") or {}).get("requests", "0")),
+        "connectedClientCount": disk.get("connectedClientCount") or 0,
+        "connectedClientLen": len(disk.get("connectedClients") or []),
     }
 
 
@@ -349,12 +499,61 @@ def render(results: list[dict]) -> None:
     print()
 
 
+def load_history(window: int = 20) -> list[dict]:
+    """Read the last `window` scan records. Never raises.
+
+    Tolerates corrupt lines, half-written lines, and records from before
+    schema_version existed (treated as v0). Returns oldest-first.
+    """
+    path = STATE_DIR / "scans.jsonl"
+    try:
+        raw = path.read_text()
+    except (OSError, UnicodeDecodeError):
+        return []
+
+    records: list[dict] = []
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            rec = json.loads(line)
+        except (json.JSONDecodeError, ValueError):
+            # half-written line from a crash, or manual edit
+            continue
+        if not isinstance(rec, dict):
+            continue
+        if "scannedAt" not in rec:
+            continue
+        rec.setdefault("schema_version", 0)  # pre-versioning records
+        if not isinstance(rec.get("results"), list):
+            rec["results"] = []
+        records.append(rec)
+
+    records.sort(key=lambda r: str(r.get("scannedAt", "")))
+    if window > 0:
+        records = records[-window:]
+    return records
+
+
+def _disk_history(disk_id: str, window: int = 20) -> list[dict]:
+    """Per-disk result entries from history, oldest-first."""
+    out = []
+    for rec in load_history(window):
+        for r in rec.get("results", []):
+            if r.get("disk") == disk_id:
+                out.append({"scannedAt": rec.get("scannedAt"), **r})
+    return out
+
+
 def save_history(results: list[dict]) -> Path:
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     path = STATE_DIR / "scans.jsonl"
     with path.open("a") as fh:
-        fh.write(json.dumps({"scannedAt": stamp, "results": results}) + "\n")
+        fh.write(json.dumps({"schema_version": SCHEMA_VERSION,
+                             "scannedAt": stamp,
+                             "results": results}) + "\n")
     return path
 
 
@@ -418,16 +617,14 @@ def diff_previous(results: list[dict]) -> list[str]:
 
 
 def show_history(limit: int = 8) -> None:
-    path = STATE_DIR / "scans.jsonl"
-    if not path.exists():
+    records = load_history(window=0)
+    if not records:
         print("No scans recorded yet. Run: scanner.py scan")
         return
-    lines = path.read_text().strip().splitlines()
-    lines.sort(key=lambda l: json.loads(l)["scannedAt"])
-    print(f"\n  {C['bold']}DISK SCANNER{C['end']}  {C['dim']}history · {len(lines)} scan(s){C['end']}\n")
+    print(f"\n  {C['bold']}DISK SCANNER{C['end']}  "
+          f"{C['dim']}history · {len(records)} scan(s){C['end']}\n")
     prev: dict[str, int] = {}
-    for line in lines[-limit:]:
-        rec = json.loads(line)
+    for rec in records[-limit:]:
         print(f"  {C['dim']}{rec['scannedAt']}{C['end']}")
         for r in rec["results"]:
             delta = ""
@@ -438,6 +635,24 @@ def show_history(limit: int = 8) -> None:
                     delta = f"  {col}{d:+d}{C['end']}"
             prev[r["disk"]] = r["score"]
             print(f"    {r['name']:<14} {r['score']:>3}/100{delta}")
+        print()
+
+    # derived readouts across the whole window, newest disk set only
+    latest = records[-1].get("results") or []
+    if latest:
+        print(f"  {C['dim']}{'─' * 58}{C['end']}")
+        for r in latest:
+            hist = _disk_history(r["disk"], FLAP_WINDOW)
+            now = datetime.now(timezone.utc)
+            growth = check_growth_rate({}, now, history=hist)
+            flap = check_flapping({}, now, history=hist)
+            print(f"  {C['bold']}{r['name']}{C['end']}")
+            if growth["severity"] != "ok":
+                print(f"    {C['dim']}growth:{C['end']} {growth['title']}")
+            if flap["severity"] != "ok":
+                print(f"    {C['info']}flapping:{C['end']} {flap['detail']}")
+            elif hist:
+                print(f"    {C['dim']}flapping: none ({len(hist)} scans){C['end']}")
         print()
 
 
@@ -508,12 +723,33 @@ def cmd_fix(args) -> int:
     return 1
 
 
-def main() -> int:
+SEVERITY_RANK = {"ok": 0, "info": 1, "warning": 2, "critical": 3}
+
+
+def exit_code_for(results: list[dict], fail_on: str) -> int:
+    """1 when any finding meets or exceeds the --fail-on threshold."""
+    if fail_on == "never":
+        return 0
+    threshold = SEVERITY_RANK[fail_on]
+    for r in results:
+        for f in r.get("findings", []):
+            if SEVERITY_RANK.get(f.get("severity"), 0) >= threshold:
+                return 1
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="scanner.py", description=__doc__)
     sub = ap.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("scan", help="scan all disks")
     s.add_argument("--json", action="store_true", help="machine-readable output")
     s.add_argument("--no-save", action="store_true", help="do not append to history")
+    s.add_argument("--fail-on", choices=["critical", "warning", "info", "never"],
+                   default="never",
+                   help="exit 1 when a finding at this severity or worse is "
+                        "present (default: never, always exit 0)")
+    s.add_argument("--from-file", metavar="PATH",
+                   help="read a disk object from a JSON file, no network calls")
     h = sub.add_parser("history", help="show previous scans")
     h.add_argument("--limit", type=int, default=8)
     f = sub.add_parser("fix", help="apply a remediation")
@@ -523,7 +759,7 @@ def main() -> int:
     f.add_argument("--revoke-delegation", action="store_true")
     f.add_argument("--yes", action="store_true",
                    help="actually apply the change; without this it only dry-runs")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
 
     if args.cmd == "fix":
         return cmd_fix(args)
@@ -533,34 +769,74 @@ def main() -> int:
         return 0
 
     now = datetime.now(timezone.utc)
-    disks = list_disks()
+
+    # --- gather disk objects, from the control plane or a local fixture
+    if args.from_file:
+        try:
+            raw = Path(args.from_file).read_text()
+            payload = json.loads(raw)
+        except OSError as e:
+            print(f"Cannot read --from-file: {e}", file=sys.stderr)
+            return 2
+        except json.JSONDecodeError as e:
+            print(f"--from-file is not valid JSON: {e}", file=sys.stderr)
+            return 2
+        disks = payload.get("data", payload) if isinstance(payload, dict) else payload
+        if isinstance(disks, dict):
+            disks = [disks]
+        if not isinstance(disks, list):
+            print("--from-file must contain a disk object or a list of them.",
+                  file=sys.stderr)
+            return 2
+    else:
+        try:
+            disks = list_disks()
+        except SystemExit as e:
+            # control plane unreachable or 401: operational error
+            print(str(e), file=sys.stderr)
+            return 2
+
     if not disks:
         print("No disks found on this account.")
-        return 0
+        return exit_code_for([], args.fail_on)
 
     results = []
     for d in disks:
-        full = disk_detail(d["id"]) if "connectedClients" not in d else d
-        results.append(diagnose(full, now))
+        if args.from_file:
+            full = d
+        else:
+            try:
+                full = disk_detail(d["id"]) if "connectedClients" not in d else d
+            except SystemExit as e:
+                print(str(e), file=sys.stderr)
+                return 2
+        disk_id = full.get("id") or ""
+        hist = [] if args.from_file else _disk_history(disk_id, FLAP_WINDOW)
+        results.append(diagnose(full, now, history=hist))
 
     if args.json:
         print(json.dumps({"scannedAt": now.isoformat(), "results": results}, indent=2))
     else:
         render(results)
-        changes = diff_previous(results)
-        if changes:
-            print(f"  {C['bold']}since last scan{C['end']}")
-            for ch in changes:
-                print(f"    {C['dim']}·{C['end']} {ch}")
-            print()
+        if not args.from_file:
+            changes = diff_previous(results)
+            if changes:
+                print(f"  {C['bold']}since last scan{C['end']}")
+                for ch in changes:
+                    print(f"    {C['dim']}·{C['end']} {ch}")
+                print()
 
     if not args.no_save:
-        path = save_history(results)
-        report = write_report(results, now)
+        try:
+            path = save_history(results)
+            report = write_report(results, now)
+        except OSError as e:
+            print(f"Cannot write scan state: {e}", file=sys.stderr)
+            return 2
         if not args.json:
             print(f"  {C['dim']}history  → {path}{C['end']}")
             print(f"  {C['dim']}report   → {report}{C['end']}\n")
-    return 0
+    return exit_code_for(results, args.fail_on)
 
 
 if __name__ == "__main__":
