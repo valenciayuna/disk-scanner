@@ -4,3 +4,7 @@ __pycache__/
 *.log
 scans.jsonl
 latest-report.md
+accepted.json
+fixes.jsonl
+report.html
+report.md

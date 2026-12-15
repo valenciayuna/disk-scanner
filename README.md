@@ -4,7 +4,7 @@
 
 **Health diagnostics for Archil disks — with the scan history written to the disk it is auditing.**
 
-`10 checks` · `0–100 score` · `actionable fixes` · `zero dependencies`
+`12 checks` · `0–100 score` · `actionable fixes` · `stdlib only`
 
 Built for the [Archil Holiday Hackathon](https://archil.com/holiday-hackathon) · `#ArchilHolidayHack`
 
@@ -29,7 +29,7 @@ a health view: which mount tokens are still alive, which are over-privileged,
 whether the client count means anything, whether the metrics are real. You find
 out when something breaks.
 
-Disk Scanner reads the control plane, runs ten checks against the live disk
+Disk Scanner reads the control plane, runs twelve checks against the live disk
 object, scores it out of 100, tells you how to fix what it found — and keeps
 every scan on the disk itself, so drift between runs becomes visible.
 
@@ -102,7 +102,7 @@ visible.
 Without the disk there is no history. Without history, half these checks are
 theatre.
 
-## The ten checks
+## The twelve checks
 
 | Check | Catches | Why it matters |
 | --- | --- | --- |
@@ -116,6 +116,8 @@ theatre.
 | `client-fields-blank` | Client records with empty `name`/`status` | Grouping and alerting break |
 | `zero-usage` | Storage provisioned, never written | Paying for nothing |
 | `never-mounted` | `available` disk with no mount history | Created and forgotten |
+| `flapping` | A finding in 3+ of the last 10 scans, but not all | Intermittent problems are invisible in one scan |
+| `growth-rate` | Storage growth in bytes/day | Cost trend, not a fault — costs at most 1 point |
 
 **Scoring:** starts at 100, deducts 10 per critical, 3 per warning, 1 per info.
 
@@ -185,12 +187,59 @@ No `pip install`. No `npm install`. Python 3.10+ and the standard library.
 ### Subcommands
 
 ```sh
-python3 scanner.py scan            # coloured report, appends to history
-python3 scanner.py scan --json     # machine-readable, for a dashboard
-python3 scanner.py scan --no-save  # look without recording
-python3 scanner.py history         # score per disk per scan, with deltas
-python3 scanner.py fix ... --yes   # remediate
+python3 scanner.py scan                    # report, appends to history
+python3 scanner.py scan --json             # machine-readable
+python3 scanner.py scan --no-save          # look without recording
+python3 scanner.py scan --from-file d.json # offline, no network calls
+python3 scanner.py scan --fail-on warning  # exit 1 when something is wrong
+python3 scanner.py scan --keep 500         # trim history after writing
+python3 scanner.py scan --notify-webhook URL
+python3 scanner.py scan --region aws-us-east-1
+python3 scanner.py scan --all-regions
+python3 scanner.py scan --prom /var/lib/node/metrics/disk.prom
+python3 scanner.py scan --format html      # static file, no JavaScript
+python3 scanner.py history                 # score per disk per scan, with deltas
+python3 scanner.py history --fixes         # what fix has actually done
+python3 scanner.py accept flapping --disk hack \
+    --reason "known API quirk" --until 2027-01-15
+python3 scanner.py accept --list
+python3 scanner.py accept --remove flapping --disk hack
+python3 scanner.py fix ... --yes           # remediate
 ```
+
+### Exit codes
+
+| Code | Meaning |
+| --- | --- |
+| 0 | below the `--fail-on` threshold (the default, `never`, always exits 0) |
+| 1 | a finding at or above the threshold is present |
+| 2 | operational error — control plane unreachable, 401, bad `--from-file`, state dir unwritable, or any region failed under `--all-regions` |
+
+`--json` still prints valid JSON on stdout at any exit code.
+
+### Accepting a finding
+
+A finding you have decided to live with can be suppressed, but never silently:
+
+```sh
+python3 scanner.py accept client-count-mismatch --disk hack \
+  --reason "API returns a stale scalar; the array is authoritative" \
+  --until 2027-01-15
+```
+
+`--reason` and `--until` are both mandatory, and `--until` may not be more than
+180 days out. Accepted findings drop out of the score, out of `--fail-on`, and
+out of notifications, but stay in history with `accepted: true` so the diff
+stays honest. When the date passes, the finding counts again and the report
+says `acceptance expired on <date>`.
+
+### Notifications
+
+`--notify-webhook URL` (or `SCANNER_WEBHOOK`) POSTs **only findings that were not
+present in the previous scan**. Nothing new, nothing sent. Slack (`{"text":...}`)
+and Discord (`{"content":...}`) are picked by hostname; anything else gets the
+Slack shape. A webhook failure logs a warning and never changes the exit code,
+and the URL is never written to history or reports.
 
 ### Another disk, another region
 
@@ -218,21 +267,73 @@ was built on:
 ## Layout
 
 ```
-scanner.py        the whole tool — stdlib only
-demo_token.py     creates and revokes a mount token, for exercising the checks
+scanner.py           CLI, checks, history, rendering
+acceptance.py        accept/suppress records with reason and expiry
+render_outputs.py    Prometheus textfile and static HTML
+demo_token.py        creates and revokes a mount token, for testing the checks
+tests/               unittest suite + one fixture per check
 ```
+
+### Tests
+
+```sh
+python3 -m unittest discover -s tests
+```
+
+65 tests, stdlib `unittest` only. They cover every check, the 10/3/1 scoring,
+the scan diff, the tolerant history reader, exit codes, acceptance expiry,
+rotation, webhook payload selection, the fix audit log, and that `fix` without
+`--yes` never reaches the mutating HTTP call (mocked and asserted). One test
+plants a token secret in a fixture disk and asserts it appears in neither
+`scans.jsonl` nor `latest-report.md`.
 
 `demo_token.py --clean` revokes whatever it created.
 
 ## Limits, stated plainly
 
-- **No historical metrics.** Archil exposes only the current value, so
-  `metrics-implausible` fires on the *shape* of the numbers, not a time series.
-- **One region per run.** `CONTROL_HOST` is a constant.
-- **It does not fix without `--yes`.** A diagnostic that can silently mutate what
-  it is diagnosing is not safe in a cron job.
-- **It does not watch.** Run it from cron, a CI step, or by hand — it reports and
-  exits.
+**History-derived trends need history.** `flapping`, the stuck-counter upgrade,
+and the growth readout all read `scans.jsonl`. On a fresh disk they have
+nothing to compare against:
+
+| Feature | Needs |
+| --- | --- |
+| growth rate | 2+ scans |
+| flapping detection | 3+ scans, and 3 hits in the last 10 |
+| "counter is stuck" upgrade | 10 consecutive zero-request scans with rising data |
+
+Below those thresholds each one says so in its own output rather than guessing.
+A single scan can tell you a disk is unhealthy; it cannot tell you a finding is
+intermittent.
+
+- **One region per run unless you ask.** `--region` picks one, `--all-regions`
+  loops all four, otherwise the built-in GCP host is used. The region list is
+  copied from what the official SDK ships — four hosts, not two.
+- **No live metrics series.** Archil exposes the current value only. The stuck
+  counter is inferred from your own stored scans, which means it is as good as
+  how often you run this.
+- **It does not fix without `--yes`.** Dry run by default, impact printed first.
+- **It does not watch.** Run it from cron or CI; it reports and exits.
+
+### Cron
+
+```sh
+# every 15 minutes, alert only on new findings, fail the job on critical
+*/15 * * * * cd /opt/disk-scanner && \
+  SCANNER_STATE=/mnt/archil/memory/disk-scanner \
+  ARCHIL_API_KEY=... SCANNER_WEBHOOK=https://hooks.slack.com/... \
+  python3 scanner.py scan --fail-on critical --keep 500 >> /var/log/disk-scanner.log 2>&1
+```
+
+### CI
+
+```yaml
+- name: Disk Scanner
+  env:
+    ARCHIL_API_KEY: ${{ secrets.ARCHIL_API_KEY }}
+    SCANNER_STATE: /tmp/disk-scanner
+  run: python3 scanner.py scan --fail-on warning --no-save
+  # exit 1 fails the job, exit 2 means the scanner itself broke
+```
 
 ---
 

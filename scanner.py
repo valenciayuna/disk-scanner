@@ -15,13 +15,25 @@ import argparse
 import json
 import os
 import sys
+import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
 CONTROL_HOST = "https://control.blue.us-central1.gcp.prod.archil.com"
 STATE_DIR = Path(os.environ.get("SCANNER_STATE", "/mnt/archil/memory/disk-scanner"))
+
+# Region -> control-plane host, exactly as the official disk SDK ships them.
+# There are four, not two: one GCP region (blue) and three AWS regions (green).
+REGIONS = {
+    "gcp-us-central1": "https://control.blue.us-central1.gcp.prod.archil.com",
+    "aws-us-east-1": "https://control.green.us-east-1.aws.prod.archil.com",
+    "aws-us-west-2": "https://control.green.us-west-2.aws.prod.archil.com",
+    "aws-eu-west-1": "https://control.green.eu-west-1.aws.prod.archil.com",
+}
+CURRENT_HOST = CONTROL_HOST      # switchable at runtime by --region
 
 SCHEMA_VERSION = 1
 # How many consecutive zero-request scans with growing data before the
@@ -489,6 +501,13 @@ def render(results: list[dict]) -> None:
                     print(f"             {C['dim']}  impact: {f['fixImpact']}{C['end']}")
         ok_count = sum(1 for f in r["findings"] if f["severity"] == "ok")
         print(f"    {C['dim']}{ok_count} check(s) passed{C['end']}")
+
+        acc = r.get("accepted") or []
+        if acc:
+            print(f"    {C['dim']}{len(acc)} accepted (excluded from score){C['end']}")
+            for a in acc:
+                print(f"      {C['dim']}· {a['id']}: {a.get('reason')} "
+                      f"until {a.get('until')}{C['end']}")
         print()
     total_crit = sum(1 for r in results for f in r["findings"] if f["severity"] == "critical")
     total_warn = sum(1 for r in results for f in r["findings"] if f["severity"] == "warning")
@@ -546,14 +565,116 @@ def _disk_history(disk_id: str, window: int = 20) -> list[dict]:
     return out
 
 
-def save_history(results: list[dict]) -> Path:
+def _new_findings(results: list[dict]) -> list[dict]:
+    """Findings present now that were absent in the previous stored scan."""
+    records = load_history(window=1)
+    if not records:
+        return []       # first scan: nothing is "new", avoid a wall of alerts
+    before = {}
+    for r in records[-1].get("results", []):
+        before[r.get("disk")] = {f.get("id") for f in r.get("findings", [])
+                                 if f.get("severity") not in (None, "ok")}
+    out = []
+    for r in results:
+        prev_ids = before.get(r.get("disk"), set())
+        for f in r.get("findings", []):
+            if f.get("severity") in (None, "ok"):
+                continue
+            if f.get("id") not in prev_ids:
+                out.append({"disk": r.get("disk"), "name": r.get("name"),
+                            "severity": f.get("severity"),
+                            "id": f.get("id"), "title": f.get("title"),
+                            "detail": f.get("detail")})
+    return out
+
+
+def _webhook_payload(url: str, new: list[dict]) -> dict:
+    """Build a Slack or Discord body depending on the target host."""
+    lines = [f"*{n['name']}* — {n['severity'].upper()}: {n['title']}"
+             for n in new]
+    text = f"Disk Scanner: {len(new)} new finding(s)\n" + "\n".join(lines)
+    host = urllib.parse.urlparse(url).hostname or ""
+    if "discord" in host:
+        return {"content": text}
+    return {"text": text}      # Slack and most others
+
+
+def notify(url: str, new: list[dict]) -> bool:
+    """POST new findings. Returns True on success. Never raises."""
+    if not new:
+        return True
+    body = json.dumps(_webhook_payload(url, new)).encode()
+    delay = 1.0
+    for attempt in range(3):        # initial try + 2 retries
+        try:
+            req = urllib.request.Request(
+                url, data=body, method="POST",
+                headers={"Content-Type": "application/json",
+                         "User-Agent": "disk-scanner/1.0"})
+            with urllib.request.urlopen(req, timeout=10) as r:
+                return 200 <= r.status < 300
+        except (urllib.error.URLError, urllib.error.HTTPError, OSError) as e:
+            if attempt == 2:
+                print(f"  warning: webhook failed after 3 attempts: {e}",
+                      file=sys.stderr)
+                return False
+            time.sleep(delay)
+            delay *= 2
+    return False
+
+
+def _chmod_best_effort(path: Path, mode: int = 0o600) -> None:
+    """Some filesystems refuse chmod. That must never break a scan."""
+    try:
+        os.chmod(path, mode)
+    except OSError:
+        pass
+
+
+def _rotate(path: Path, keep: int) -> None:
+    """Keep the newest `keep` lines. Write to temp then os.replace."""
+    if keep <= 0:
+        return
+    try:
+        lines = path.read_text().splitlines()
+    except OSError:
+        return
+    if len(lines) <= keep:
+        return
+    tmp = path.with_suffix(".rotate.tmp")
+    tmp.write_text("\n".join(lines[-keep:]) + "\n")
+    os.replace(tmp, path)
+    _chmod_best_effort(path)
+
+
+def save_history(results: list[dict], keep: int = 500) -> Path:
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     path = STATE_DIR / "scans.jsonl"
-    with path.open("a") as fh:
-        fh.write(json.dumps({"schema_version": SCHEMA_VERSION,
-                             "scannedAt": stamp,
-                             "results": results}) + "\n")
+    line = json.dumps({"schema_version": SCHEMA_VERSION,
+                       "scannedAt": stamp,
+                       "results": results}) + "\n"
+
+    # Atomic append: one writer at a time via an advisory lock where available.
+    try:
+        import fcntl
+    except ImportError:      # Windows and friends: append without the lock
+        with path.open("a") as fh:
+            fh.write(line)
+    else:
+        with path.open("a") as fh:
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+                fh.write(line)
+                fh.flush()
+            finally:
+                try:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
+
+    _chmod_best_effort(path)
+    _rotate(path, keep)
     return path
 
 
@@ -582,6 +703,7 @@ def write_report(results: list[dict], now: datetime) -> Path:
             lines.append("All checks passed.")
         lines.append("")
     path.write_text("\n".join(lines))
+    _chmod_best_effort(path)
     return path
 
 
@@ -671,6 +793,39 @@ def api_delete(path: str) -> tuple[int, str]:
         return e.code, e.read().decode(errors="replace")[:200]
 
 
+def _audit_fix(action: str, disk: str, target: str, dry_run: bool,
+               result: str, http_status: int | None = None) -> None:
+    """Append one record per fix invocation. Never raises."""
+    try:
+        import getpass
+        import socket
+        rec = {
+            "at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "action": action,
+            "disk": disk,
+            "target": target,
+            "dry_run": dry_run,
+            "result": result,
+            "http": http_status,
+            "user": getpass.getuser(),
+            "host": socket.gethostname(),
+        }
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        path = STATE_DIR / "fixes.jsonl"
+        with path.open("a") as fh:
+            fh.write(json.dumps(rec) + "\n")
+        _chmod_best_effort(path)
+    except OSError:
+        pass        # audit is best-effort; never fail the fix because of it
+
+
+def _redact(value: str) -> str:
+    """nickname + first 12 chars of an identifier, never the full secret."""
+    if not value:
+        return ""
+    return value[:12] + "…"
+
+
 def cmd_fix(args) -> int:
     """Apply a fix, but only with --yes."""
     target = args.disk or ""
@@ -691,16 +846,21 @@ def cmd_fix(args) -> int:
             print(f"No active token named '{args.revoke_token}' on {target}.")
             return 1
         ident = match[0]["identifier"]
-        print(f"\n  About to revoke token '{args.revoke_token}' ({ident[:12]}…) on {target}.")
+        label = f"{args.revoke_token} {_redact(ident)}"
+        print(f"\n  About to revoke token '{args.revoke_token}' "
+              f"({_redact(ident)}) on {target}.")
         print(f"  {C['warning']}Any client still using this token loses access on its "
               f"next mount.{C['end']}")
         if not args.yes:
             print(f"\n  Re-run with {C['bold']}--yes{C['end']} to apply.\n")
+            _audit_fix("revoke-token", target, label, True, "dry-run")
             return 0
         status, body = api_delete(
             f"/api/disks/{target}/users/token?identifier={ident}")
         ok = status in (200, 204)
         print(f"  {'✓ revoked' if ok else '✗ failed'} — HTTP {status} {body if not ok else ''}\n")
+        _audit_fix("revoke-token", target, label, False,
+                   "ok" if ok else "error", status)
         return 0 if ok else 1
 
     if args.revoke_delegation:
@@ -713,17 +873,95 @@ def cmd_fix(args) -> int:
         print(f"  {C['warning']}Only safe if the process that held the lock is gone.{C['end']}")
         if not args.yes:
             print(f"\n  Re-run with {C['bold']}--yes{C['end']} to apply.\n")
+            _audit_fix("revoke-delegation", target, f"{len(orphans)} delegation(s)",
+                       True, "dry-run")
             return 0
         status, body = api_delete(f"/api/disks/{target}/revoke-delegation")
         ok = status in (200, 204)
         print(f"  {'✓ revoked' if ok else '✗ failed'} — HTTP {status} {body if not ok else ''}\n")
+        _audit_fix("revoke-delegation", target, f"{len(orphans)} delegation(s)",
+                   False, "ok" if ok else "error", status)
         return 0 if ok else 1
 
     print("Nothing to fix. Use --revoke-token <nickname> or --revoke-delegation.")
     return 1
 
 
+def show_fixes(limit: int = 20) -> None:
+    path = STATE_DIR / "fixes.jsonl"
+    try:
+        raw = path.read_text()
+    except OSError:
+        print("\n  No fix history recorded.\n")
+        return
+    records = []
+    for line in raw.splitlines():
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(rec, dict) and "at" in rec:
+            records.append(rec)
+    if not records:
+        print("\n  No fix history recorded.\n")
+        return
+    print(f"\n  {C['bold']}FIX HISTORY{C['end']}  "
+          f"{C['dim']}{len(records)} invocation(s){C['end']}\n")
+    for rec in records[-limit:]:
+        dry = rec.get("dry_run")
+        col = C["dim"] if dry else (C["ok"] if rec.get("result") == "ok" else C["critical"])
+        label = "dry-run" if dry else rec.get("result", "?")
+        http = rec.get("http")
+        print(f"  {C['dim']}{rec.get('at')}{C['end']}  {col}{label:<8}{C['end']} "
+              f"{rec.get('action')}  {C['dim']}{rec.get('target')}{C['end']}"
+              + (f"  {C['dim']}HTTP {http}{C['end']}" if http else ""))
+        print(f"           {C['dim']}{rec.get('user')}@{rec.get('host')} · "
+              f"{rec.get('disk')}{C['end']}")
+    print()
+
+
 SEVERITY_RANK = {"ok": 0, "info": 1, "warning": 2, "critical": 3}
+
+
+def apply_acceptances(results: list[dict], state_dir: Path) -> None:
+    """Move accepted findings out of the scored set onto the result.
+
+    An accepted finding:
+      - stops deducting score
+      - is ignored by --fail-on and by notifications
+      - is still written to history with accepted: true, so the diff stays honest
+    Once its expiry passes it counts again and says so.
+    """
+    import acceptance
+
+    for r in results:
+        disk = r.get("disk") or ""
+        active = acceptance.active_for(state_dir, disk)
+        expired = acceptance.expired_for(state_dir, disk)
+        if not active and not expired:
+            continue
+
+        kept, accepted_list = [], []
+        for f in r.get("findings", []):
+            fid = f.get("id")
+            if fid in active and f.get("severity") != "ok":
+                entry = active[fid]
+                accepted_list.append({**f, "accepted": True,
+                                      "reason": entry.get("reason"),
+                                      "until": entry.get("until")})
+                continue
+            if fid in expired and f.get("severity") != "ok":
+                entry = expired[fid]
+                f = {**f, "severity": "info",
+                     "detail": (f"{f.get('detail','')} "
+                                f"[acceptance expired on {entry.get('until')}]").strip()}
+            kept.append(f)
+
+        r["findings"] = kept
+        r["accepted"] = accepted_list
+        weight = {"critical": 10, "warning": 3, "info": 1, "ok": 0}
+        r["score"] = max(0, 100 - sum(weight.get(f.get("severity"), 0)
+                                      for f in kept))
 
 
 def exit_code_for(results: list[dict], fail_on: str) -> int:
@@ -738,6 +976,50 @@ def exit_code_for(results: list[dict], fail_on: str) -> int:
     return 0
 
 
+def cmd_accept(args) -> int:
+    """Manage acceptance records. Writer only; the scan applies them."""
+    import acceptance
+
+    if args.list:
+        entries = acceptance.list_all(STATE_DIR)
+        if not entries:
+            print("\n  No acceptances recorded.\n")
+            return 0
+        print(f"\n  {C['bold']}ACCEPTED FINDINGS{C['end']}\n")
+        for e in entries:
+            state = ("expired" if e.get("expired") else "active")
+            col = C["critical"] if e.get("expired") else C["ok"]
+            print(f"  {col}{state:<8}{C['end']} {e.get('check_id')}  "
+                  f"{C['dim']}on {e.get('disk')} until {e.get('until')}{C['end']}")
+            print(f"           {C['dim']}reason: {e.get('reason')}{C['end']}")
+        print()
+        return 0
+
+    disk = (args.disk or "").strip()
+    if not disk:
+        print("--disk is required.", file=sys.stderr)
+        return 2
+
+    if args.remove:
+        ok, msg = acceptance.remove(STATE_DIR, args.remove, disk)
+        print(("  " if ok else "  error: ") + msg)
+        return 0 if ok else 1
+
+    check_id = (args.check_id or "").strip()
+    if not check_id:
+        print("A check id is required, e.g. scanner.py accept flapping "
+              "--disk hack --reason '...' --until 2027-01-01", file=sys.stderr)
+        return 2
+    if not args.reason or not args.until:
+        print("--reason and --until are both required to accept a finding.",
+              file=sys.stderr)
+        return 2
+
+    ok, msg = acceptance.add(STATE_DIR, check_id, disk, args.reason, args.until)
+    print(("  " if ok else "  error: ") + msg)
+    return 0 if ok else 1
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="scanner.py", description=__doc__)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -750,8 +1032,33 @@ def main(argv: list[str] | None = None) -> int:
                         "present (default: never, always exit 0)")
     s.add_argument("--from-file", metavar="PATH",
                    help="read a disk object from a JSON file, no network calls")
+    s.add_argument("--notify-webhook", metavar="URL",
+                   help="POST new findings to a Slack or Discord webhook "
+                        "(or set SCANNER_WEBHOOK)")
+    s.add_argument("--keep", type=int, default=500, metavar="N",
+                   help="keep at most N history records (default 500)")
+    s.add_argument("--region", choices=sorted(REGIONS),
+                   help="which region to scan (default: the built-in GCP one)")
+    s.add_argument("--all-regions", action="store_true",
+                   help="scan every region in REGIONS; per-region failures do "
+                        "not abort the others")
+    s.add_argument("--prom", metavar="PATH",
+                   help="also write a Prometheus textfile to PATH")
+    s.add_argument("--format", choices=["md", "html"],
+                   help="write the report as markdown or a static HTML file; "
+                        "prints the path")
     h = sub.add_parser("history", help="show previous scans")
     h.add_argument("--limit", type=int, default=8)
+    h.add_argument("--fixes", action="store_true",
+                   help="show the fix audit log instead of scans")
+    a = sub.add_parser("accept", help="suppress a finding with a reason and expiry")
+    a.add_argument("check_id", nargs="?", help="finding id, e.g. flapping")
+    a.add_argument("--disk", required=False, help="disk name or id")
+    a.add_argument("--reason", help="why this is acceptable (required to add)")
+    a.add_argument("--until", help="YYYY-MM-DD, at most 180 days out")
+    a.add_argument("--list", action="store_true", help="show current acceptances")
+    a.add_argument("--remove", metavar="CHECK_ID",
+                   help="drop an acceptance for --disk")
     f = sub.add_parser("fix", help="apply a remediation")
     f.add_argument("--disk", help="disk id")
     f.add_argument("--disk-name", help="disk name, resolved via the API")
@@ -765,57 +1072,110 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_fix(args)
 
     if args.cmd == "history":
-        show_history(args.limit)
+        if getattr(args, "fixes", False):
+            show_fixes(args.limit)
+        else:
+            show_history(args.limit)
         return 0
 
+    if args.cmd == "accept":
+        return cmd_accept(args)
+
     now = datetime.now(timezone.utc)
+    global CURRENT_HOST
 
-    # --- gather disk objects, from the control plane or a local fixture
+    # --- resolve which control planes to hit
     if args.from_file:
-        try:
-            raw = Path(args.from_file).read_text()
-            payload = json.loads(raw)
-        except OSError as e:
-            print(f"Cannot read --from-file: {e}", file=sys.stderr)
-            return 2
-        except json.JSONDecodeError as e:
-            print(f"--from-file is not valid JSON: {e}", file=sys.stderr)
-            return 2
-        disks = payload.get("data", payload) if isinstance(payload, dict) else payload
-        if isinstance(disks, dict):
-            disks = [disks]
-        if not isinstance(disks, list):
-            print("--from-file must contain a disk object or a list of them.",
-                  file=sys.stderr)
-            return 2
+        region_hosts = [(None, None)]
+    elif args.all_regions:
+        region_hosts = [(name, host) for name, host in sorted(REGIONS.items())]
+    elif args.region:
+        region_hosts = [(args.region, REGIONS[args.region])]
     else:
-        try:
-            disks = list_disks()
-        except SystemExit as e:
-            # control plane unreachable or 401: operational error
-            print(str(e), file=sys.stderr)
-            return 2
+        region_hosts = [(None, CONTROL_HOST)]
 
-    if not disks:
-        print("No disks found on this account.")
-        return exit_code_for([], args.fail_on)
+    all_results: list[dict] = []
+    region_errors: list[str] = []
 
-    results = []
-    for d in disks:
+    for region_name, host in region_hosts:
+        if host:
+            CURRENT_HOST = host
+
+        # --- gather disk objects, from the control plane or a local fixture
         if args.from_file:
-            full = d
+            try:
+                raw = Path(args.from_file).read_text()
+                payload = json.loads(raw)
+            except OSError as e:
+                print(f"Cannot read --from-file: {e}", file=sys.stderr)
+                return 2
+            except json.JSONDecodeError as e:
+                print(f"--from-file is not valid JSON: {e}", file=sys.stderr)
+                return 2
+            disks = payload.get("data", payload) if isinstance(payload, dict) else payload
+            if isinstance(disks, dict):
+                disks = [disks]
+            if not isinstance(disks, list):
+                print("--from-file must contain a disk object or a list of them.",
+                      file=sys.stderr)
+                return 2
         else:
             try:
-                full = disk_detail(d["id"]) if "connectedClients" not in d else d
+                disks = list_disks()
             except SystemExit as e:
-                print(str(e), file=sys.stderr)
-                return 2
-        disk_id = full.get("id") or ""
-        hist = [] if args.from_file else _disk_history(disk_id, FLAP_WINDOW)
-        results.append(diagnose(full, now, history=hist))
+                # one region failing must not abort the rest
+                region_errors.append(f"{region_name or 'default'}: {e}")
+                if not args.all_regions:
+                    print(str(e), file=sys.stderr)
+                    return 2
+                if not args.json:
+                    print(f"  {C['critical']}region {region_name} failed: "
+                          f"{e}{C['end']}", file=sys.stderr)
+                continue
+
+        if not disks:
+            if not args.json:
+                label = region_name or "default region"
+                print(f"  {C['dim']}no disks in {label}{C['end']}")
+            continue
+
+        results = []
+        for d in disks:
+            if args.from_file:
+                full = d
+            else:
+                try:
+                    full = disk_detail(d["id"]) if "connectedClients" not in d else d
+                except SystemExit as e:
+                    region_errors.append(f"{region_name or 'default'}: {e}")
+                    if not args.all_regions:
+                        print(str(e), file=sys.stderr)
+                        return 2
+                    continue
+            if region_name and not full.get("region"):
+                full = {**full, "region": region_name}
+            disk_id = full.get("id") or ""
+            hist = [] if args.from_file else _disk_history(disk_id, FLAP_WINDOW)
+            results.append(diagnose(full, now, history=hist))
+
+        apply_acceptances(results, STATE_DIR)
+
+        if region_name and not args.json:
+            print(f"\n  {C['bold']}region {region_name}{C['end']}  "
+                  f"{C['dim']}{host}{C['end']}")
+        all_results.extend(results)
+
+    results = all_results
+
+    if not results:
+        print("No disks found.", file=sys.stderr)
+        return 2 if region_errors else exit_code_for([], args.fail_on)
 
     if args.json:
-        print(json.dumps({"scannedAt": now.isoformat(), "results": results}, indent=2))
+        payload = {"scannedAt": now.isoformat(), "results": results}
+        if region_errors:
+            payload["regionErrors"] = region_errors
+        print(json.dumps(payload, indent=2))
     else:
         render(results)
         if not args.from_file:
@@ -825,10 +1185,54 @@ def main(argv: list[str] | None = None) -> int:
                 for ch in changes:
                     print(f"    {C['dim']}·{C['end']} {ch}")
                 print()
+        if region_errors:
+            print(f"  {C['critical']}{len(region_errors)} region error(s):{C['end']}")
+            for err in region_errors:
+                print(f"    {C['dim']}{err}{C['end']}")
+            print()
+
+    # --- notify on new findings only, after acceptances so suppressed ones skip
+    hook = args.notify_webhook or os.environ.get("SCANNER_WEBHOOK")
+    if hook and not args.from_file:
+        new_findings = _new_findings(results)
+        if new_findings:
+            notify(hook, new_findings)
+            if not args.json:
+                print(f"  {C['dim']}notified {len(new_findings)} new finding(s)"
+                      f"{C['end']}\n")
+
+    if args.prom:
+        import render_outputs
+        try:
+            prom_path = render_outputs.prometheus(results, now, Path(args.prom))
+        except OSError as e:
+            print(f"Cannot write --prom: {e}", file=sys.stderr)
+            if not args.json:
+                return 2
+        else:
+            if not args.json:
+                print(f"  {C['dim']}prometheus → {prom_path}{C['end']}")
+
+    if args.format:
+        import render_outputs
+        target = STATE_DIR / ("report.html" if args.format == "html" else "report.md")
+        try:
+            if args.format == "html":
+                out_path = render_outputs.write_html(results, now, target)
+            else:
+                render_outputs._atomic_write(target, render_outputs.markdown(results, now))
+                out_path = target
+        except OSError as e:
+            print(f"Cannot write --format: {e}", file=sys.stderr)
+            if not args.json:
+                return 2
+        else:
+            if not args.json:
+                print(f"  {C['dim']}{args.format:<9}→ {out_path}{C['end']}")
 
     if not args.no_save:
         try:
-            path = save_history(results)
+            path = save_history(results, keep=args.keep)
             report = write_report(results, now)
         except OSError as e:
             print(f"Cannot write scan state: {e}", file=sys.stderr)
@@ -836,6 +1240,10 @@ def main(argv: list[str] | None = None) -> int:
         if not args.json:
             print(f"  {C['dim']}history  → {path}{C['end']}")
             print(f"  {C['dim']}report   → {report}{C['end']}\n")
+
+    if region_errors:
+        # a failed region is an operational error even if the rest succeeded
+        return 2
     return exit_code_for(results, args.fail_on)
 
 
